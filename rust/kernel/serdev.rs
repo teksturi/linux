@@ -103,7 +103,7 @@ impl<T: Driver + 'static> Adapter<T> {
         // SAFETY: The serial device bus only ever calls the probe callback with a valid pointer to a
         // `struct serdev_device`.
         //
-        // INVARIANT: `pdev` is valid for the duration of `probe_callback()`.
+        // INVARIANT: `sdev` is valid for the duration of `probe_callback()`.
         let sdev = unsafe { &*sdev.cast::<Device<device::CoreInternal>>() };
         let info = <Self as driver::Adapter>::id_info(sdev.as_ref());
 
@@ -119,7 +119,7 @@ impl<T: Driver + 'static> Adapter<T> {
         // SAFETY: The serial device bus only ever calls the remove callback with a valid pointer to a
         // `struct serdev_device`.
         //
-        // INVARIANT: `sdev` is valid for the duration of `probe_callback()`.
+        // INVARIANT: `sdev` is valid for the duration of `remove_callback()`.
         let sdev = unsafe { &*sdev.cast::<Device<device::CoreInternal>>() };
 
         // SAFETY: `remove_callback` is only ever called after a successful call to
@@ -156,10 +156,10 @@ impl<T: Driver + 'static> Adapter<T> {
         // SAFETY: The serial device bus only ever calls the receive buf callback with a valid
         // pointer to a `struct serdev_device`.
         //
-        // INVARIANT: `sdev` is valid for the duration of `receive_buf_callback()`.
+        // INVARIANT: `sdev` is valid for the duration of `write_wakeup_callback()`.
         let sdev = unsafe { &*sdev.cast::<Device<device::CoreInternal>>() };
 
-        // SAFETY: `receive_buf_callback` is only ever called after a successful call to
+        // SAFETY: `write_wakeup_callback` is only ever called after a successful call to
         // `probe_callback`, hence it's guaranteed that `Device::set_drvdata()` has been called
         // and stored a `Pin<KBox<T>>`.
         let data = unsafe { sdev.as_ref().drvdata_obtain::<T>() };
@@ -216,7 +216,7 @@ macro_rules! module_serdev_device_driver {
 ///     MODULE_OF_TABLE,
 ///     <MyDriver as platform::Driver>::IdInfo,
 ///     [
-///         (of::DeviceId::new(c_str!("test,device")), ())
+///         (of::DeviceId::new(c"test,device"), ())
 ///     ]
 /// );
 ///
@@ -225,7 +225,7 @@ macro_rules! module_serdev_device_driver {
 ///     MODULE_ACPI_TABLE,
 ///     <MyDriver as platform::Driver>::IdInfo,
 ///     [
-///         (acpi::DeviceId::new(c_str!("LNUXBEEF")), ())
+///         (acpi::DeviceId::new(c"LNUXBEEF"), ())
 ///     ]
 /// );
 ///
@@ -281,6 +281,10 @@ pub trait Driver: Send {
         let _ = (dev, this);
     }
 
+    // No other bus driver implements Ops in in same trait. There is always
+    // separate vtable for those. Not entirely sure if that will be problem. I'm
+    // just thinking consistency here.
+
     /// Serial device bus device data receive callback.
     ///
     /// Called when data got received from device.
@@ -293,8 +297,17 @@ pub trait Driver: Send {
 
     /// Serial device bus device write wakeup callback.
     ///
-    /// Called when ready to transmit more data.
-    /// This function must not sleep.
+    /// Called when ready to transmit more data. This function must not sleep.
+    /// 
+    /// Here I was thinking if we make this unsafe just because it is really
+    /// easy to miss that "must not sleep". Then we should also remove "may
+    /// sleep" from receive doc comment.
+    /// 
+    /// Also should we have different state here so at least it is not possible
+    /// to call wait_until_sent() or write_sync() in this context.
+    /// 
+    /// Many many drivers also use "serdev_device_write_wakeup()" for this. We
+    /// probably need easy way to set that to here.
     fn write_wakeup(_dev: &Device<device::Bound>, _this: Pin<&Self>) {
         build_error!(VTABLE_DEFAULT_ERROR)
     }
@@ -338,12 +351,19 @@ impl Device<device::Core> {
     /// TODO
     pub fn set_parity(&self, parity: Parity) -> Result {
         // SAFETY: `self.as_raw()` is guaranteed to be a pointer to a valid `serdev_device`.
-        to_result(unsafe { bindings::serdev_device_set_parity(self.as_raw(), parity as u32) })
+        to_result(unsafe {
+            bindings::serdev_device_set_parity(self.as_raw(), parity as bindings::serdev_parity)
+        })
     }
 }
 
 impl Device<device::Bound> {
     /// TODO
+    ///
+    /// It seems that many times timeout is MAX_SCHEDULE_TIMEOUT. That will also
+    /// be the case if timeout = 0. So maybe we should have timeout enum where
+    /// we have NoneZero<Jiffies> and MaxScheduleTimeout variant? That will prevent
+    /// accidental usage of 0 as timeout which is actually MAX_SCHEDULE_TIMEOUT.
     pub fn write_sync(&self, data: &[u8], timeout: Jiffies) -> Result<usize> {
         let timeout = timeout.try_into().unwrap_or(isize::MAX);
         // SAFETY:
@@ -368,6 +388,9 @@ impl Device<device::Bound> {
         // - `self.as_raw()` is guaranteed to be a pointer to a valid `serdev_device`.
         // - `data.as_ptr()` is guaranteed to be a valid array pointer with the size of
         //   `data.len()`.
+        //
+        // As this is async maybe add safety comment that data is really valid the whole time until
+        // write is done? Or something similar.
         to_result(unsafe {
             bindings::serdev_device_write_buf(self.as_raw(), data.as_ptr(), data.len())
         })
@@ -381,7 +404,12 @@ impl Device<device::Bound> {
 
     /// Wait for the data to be sent.
     ///
-    /// After this function, the write bvffer of the controller should be empty.
+    /// After this function, the write buffer of the controller should be empty.
+    ///
+    /// Maybe we should rename this to write_await so it match rust async
+    /// naming? Also this probably should ever be called after write_async so I
+    /// was also thinking should there be state tracking between write_async.
+    /// Also better documentation that this is used with write_async.
     pub fn wait_until_sent(&self, timeout: Jiffies) {
         let timeout = timeout.try_into().unwrap_or(isize::MAX);
         // SAFETY: `self.as_raw()` is guaranteed to be a pointer to a valid `serdev_device`.
