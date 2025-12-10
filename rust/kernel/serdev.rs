@@ -15,6 +15,7 @@ use core::{
 
 use crate::{
     acpi,
+    container_of,
     device,
     driver,
     error::{
@@ -420,6 +421,26 @@ impl<Ctx: device::DeviceContext> AsRef<device::Device<Ctx>> for Device<Ctx> {
 
         // SAFETY: `dev` points to a valid `struct device`.
         unsafe { device::Device::from_raw(dev) }
+    }
+}
+
+impl<Ctx: device::DeviceContext> TryFrom<&device::Device<Ctx>> for &Device<Ctx> {
+    type Error = kernel::error::Error;
+
+    fn try_from(dev: &device::Device<Ctx>) -> Result<Self, Self::Error> {
+        // SAFETY: By the type invariant of `Device`, `dev.as_raw()` is a valid pointer to a
+        // `struct device`.
+        if !unsafe { bindings::is_serdev_device(dev.as_raw()) } {
+            return Err(EINVAL);
+        }
+
+        // SAFETY: We've just verified that the device_type of `dev` is
+        // `serdev_device_type`, hence `dev` must be embedded in a valid `struct
+        // serdev_device_driver` as guaranteed by the corresponding C code.
+        let sdev = unsafe { container_of!(dev.as_raw(), bindings::serdev_device, dev) };
+
+        // SAFETY: `sdev` is a valid pointer to a `struct serdev_device_driver`.
+        Ok(unsafe { &*sdev.cast() })
     }
 }
 
